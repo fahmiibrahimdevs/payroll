@@ -792,6 +792,65 @@ document.addEventListener('DOMContentLoaded', function () {
     let isCameraReady = false;
     let isCasualWorker = false;
     let savedCasualWorkType = '';
+    let isSubmittingClock = false;
+    let clockSubmitSeq = 0;
+    let clockTimeoutTimer = null;
+    let slowNetworkAlertShown = false;
+
+    function resetClockSubmitButton() {
+        const spinner = document.getElementById('webClockSubmitBtnSpinner');
+        const btnText = document.getElementById('webClockSubmitBtnText');
+        updateSubmitButtonState();
+        if (spinner) spinner.style.display = 'none';
+        if (btnText) btnText.style.display = 'inline-block';
+    }
+
+    function showSlowWifiAlert(reason) {
+        if (slowNetworkAlertShown) return;
+        slowNetworkAlertShown = true;
+
+        const isOffline = reason === 'offline';
+        const title = isOffline ? 'Tidak Ada Koneksi Internet' : 'Koneksi Wi-Fi / Jaringan Lambat';
+        const messageHtml = isOffline
+            ? 'Perangkat Anda sedang tidak terhubung ke internet.<br><br>Jika menggunakan <b>Wi-Fi kantor yang bermasalah</b>, silakan matikan Wi-Fi sementara dan <b>ganti ke paket data seluler</b>, lalu coba kirim lagi.'
+            : 'Pengiriman foto presensi gagal atau terlalu lama karena koneksi <b>Wi-Fi / jaringan sedang ngelag</b>.<br><br>Silakan <b>matikan Wi-Fi sementara dan gunakan paket data seluler</b>, lalu klik <b>Simpan Foto & Absen</b> lagi.<br><small class="text-muted d-block mt-2">Foto selfie Anda tetap aman, tidak perlu foto ulang.</small>';
+
+        if (typeof Swal !== 'undefined') {
+            Swal.fire({
+                icon: 'warning',
+                title: title,
+                html: messageHtml,
+                confirmButtonText: 'Mengerti, Coba Lagi',
+                confirmButtonColor: '#0b52aa'
+            });
+        } else {
+            alert('Koneksi Wi-Fi / jaringan sedang lambat atau terputus. Silakan matikan Wi-Fi sementara dan gunakan paket data seluler, lalu coba kirim lagi.');
+        }
+    }
+
+    function registerLivewireRequestHook() {
+        if (window.Livewire && typeof window.Livewire.hook === 'function' && !window.__webClockLivewireHookRegistered) {
+            window.__webClockLivewireHookRegistered = true;
+            window.Livewire.hook('request', ({ fail }) => {
+                fail(({ status, preventDefault }) => {
+                    if (!isSubmittingClock) return;
+                    if (!status || status === 408 || status >= 500) {
+                        if (typeof preventDefault === 'function') preventDefault();
+                        isSubmittingClock = false;
+                        if (clockTimeoutTimer) {
+                            clearTimeout(clockTimeoutTimer);
+                            clockTimeoutTimer = null;
+                        }
+                        resetClockSubmitButton();
+                        showSlowWifiAlert('failed');
+                    }
+                });
+            });
+        }
+    }
+
+    registerLivewireRequestHook();
+    document.addEventListener('livewire:init', registerLivewireRequestHook);
 
     // 1. Live Analog Clock Ticker
     function updateAnalogClock() {
@@ -1426,7 +1485,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const sx = (vWidth - squareDim) / 2;
         const sy = (vHeight - squareDim) / 2;
 
-        const outputDim = Math.max(720, squareDim);
+        const outputDim = Math.min(640, Math.max(480, squareDim));
         canvas.width = outputDim;
         canvas.height = outputDim;
 
@@ -1442,7 +1501,7 @@ document.addEventListener('DOMContentLoaded', function () {
         // Gambar watermark Timemark permanen di atas canvas foto
         drawTimemarkWatermarkOnCanvas(ctx, canvas.width, canvas.height);
 
-        currentPhotoBase64 = canvas.toDataURL('image/jpeg', 0.88);
+        currentPhotoBase64 = canvas.toDataURL('image/jpeg', 0.75);
 
         photoPreview.src = currentPhotoBase64;
         photoPreview.style.display = 'block';
@@ -2062,6 +2121,14 @@ document.addEventListener('DOMContentLoaded', function () {
             return;
         }
 
+        if (navigator.onLine === false) {
+            slowNetworkAlertShown = false;
+            showSlowWifiAlert('offline');
+            return;
+        }
+
+        if (isSubmittingClock) return;
+
         if (submitBtn) {
             submitBtn.disabled = true;
             submitBtn.style.opacity = '0.55';
@@ -2071,16 +2138,47 @@ document.addEventListener('DOMContentLoaded', function () {
         if (btnText) btnText.style.display = 'none';
 
         const deviceInfo = navigator.userAgent || 'Web Browser';
+        const seq = ++clockSubmitSeq;
+        isSubmittingClock = true;
+        slowNetworkAlertShown = false;
+
+        if (clockTimeoutTimer) {
+            clearTimeout(clockTimeoutTimer);
+        }
+        clockTimeoutTimer = setTimeout(() => {
+            if (isSubmittingClock && clockSubmitSeq === seq) {
+                isSubmittingClock = false;
+                resetClockSubmitButton();
+                showSlowWifiAlert('timeout');
+            }
+        }, 20000);
 
         const rootEl = document.getElementById('attendanceClockRoot') || document.getElementById('webClockModal')?.closest('[wire\\:id]');
         if (window.Livewire && rootEl) {
             const comp = window.Livewire.find(rootEl.getAttribute('wire:id'));
             comp.call('recordClock', currentClockType, currentPhotoBase64, currentLatitude, currentLongitude, notes, deviceInfo, currentAccuracy, casualWorkType, earlyDepartureReason)
+                .catch((err) => {
+                    if (clockSubmitSeq !== seq) return;
+                    if (err && err.status && err.status !== 408 && err.status < 500) return;
+                    console.warn('recordClock request error:', err);
+                    showSlowWifiAlert('failed');
+                })
                 .finally(() => {
-                    updateSubmitButtonState();
-                    if (spinner) spinner.style.display = 'none';
-                    if (btnText) btnText.style.display = 'inline-block';
+                    if (clockSubmitSeq !== seq) return;
+                    isSubmittingClock = false;
+                    if (clockTimeoutTimer) {
+                        clearTimeout(clockTimeoutTimer);
+                        clockTimeoutTimer = null;
+                    }
+                    resetClockSubmitButton();
                 });
+        } else {
+            isSubmittingClock = false;
+            if (clockTimeoutTimer) {
+                clearTimeout(clockTimeoutTimer);
+                clockTimeoutTimer = null;
+            }
+            resetClockSubmitButton();
         }
     };
 });
